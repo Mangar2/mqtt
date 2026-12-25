@@ -79,7 +79,7 @@ Logging precedence for this client:
 - construct `YahaMqttClient` with `makeBrokerTransport()`
 - start component and MQTT client lifecycle
 - start HTTP listener for dynamic path routing
-- run until signal and perform clean shutdown
+- run until signal, calling `RemoteServiceComponent::retryMappingLoadIfDue` every loop cycle, and perform clean shutdown
 - HTTP listen false branch emits deterministic error log (`remoteservice_client[error] op=http_listen ...`).
 
 ## Deployment integration

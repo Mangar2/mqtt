@@ -78,6 +78,7 @@ Member function:
 | `getSubscriptions` | `SubscriptionMap() const` | Returns monitor subscription `<monitorTopicPrefix>/#` |
 | `handleMessage` | `void(const Message&)` | Triggers reload on matching monitor key path |
 | `run` | `void()` | Starts lifecycle and performs startup mapping load |
+| `retryMappingLoadIfDue` | `void(std::chrono::steady_clock::time_point)` | Retries the mapping load when none succeeded yet and a retry is due; called periodically by the runtime loop |
 | `close` | `void()` | Stops lifecycle flag |
 | `setPublishCallback` | `void(PublishCallback)` | Stores callback for phase-3 publish handoff |
 | `isRunning` | `bool() const` | Lifecycle diagnostic helper |
@@ -115,6 +116,10 @@ Member function:
 - FileStore HTTP reload requests use bounded client timeouts (connect/read/write) to avoid long blocking during startup/reload failure paths.
 - Successful GET with valid payload atomically replaces full in-memory map.
 - Startup load failure keeps empty map and continues runtime.
+- Until one load succeeded, `retryMappingLoadIfDue()` repeats the load without attempt limit. The first retry is due
+	1 s after `run()`, the delay then doubles up to 60 s. This covers a reboot where FileStore starts after this service.
+- Any successful load (startup, retry or monitor) ends the retries.
+- Reloads are serialized by `mappingReloadMutex_`.
 - `handleMessage()` inspects monitor payloads on `<monitorTopicPrefix>/#`.
 - Monitor payload parsing for `keyPath` uses `JsonValue::try_parse(...)` and requires
 	`keyPath` to be a JSON string.
@@ -124,6 +129,7 @@ Member function:
 Lifecycle logging:
 
 - startup load logs one success/failure line with trigger `startup`
+- each retry logs one success/failure line with trigger `retry`
 - monitor reload logs one matched/ignored trigger line
 - monitor reload success/failure logs include trigger `monitor`
 - duplicate-path mapping warnings continue to log to `std::cerr`
@@ -141,6 +147,9 @@ Lifecycle logging:
 		- retain set to `false`
 - Unknown service path or device id returns `ServiceNotFound`.
 - `publishCommand()` calls `resolveCommand()` and publishes resolved message via injected callback.
+- Unresolved commands emit `remote_service[error] op=publish_command reason=<reason> path=... deviceId=...` on
+	`std::cerr`; `<reason>` is `mapping_not_loaded` before the first successful load, else `service_not_found`.
+	Path and device id are untrusted: logged with at most 64 characters, non-printable characters replaced by `?`.
 - Callback missing or callback exception returns `PublishFailed`.
 - Callback missing, callback exception, and callback non-success results emit structured error logs (`remote_service[error] op=publish_command ...`).
 - Callback success emits a structured outgoing message-flow log line via shared `buildMessageLogLine`

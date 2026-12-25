@@ -5,6 +5,7 @@
 
 #include "httplib.h"
 
+#include <algorithm>
 #include <cmath>
 #include <exception>
 #include <format>
@@ -21,6 +22,21 @@ constexpr int kFileStoreConnectTimeoutSeconds{1};
 constexpr int kFileStoreReadTimeoutSeconds{1};
 constexpr int kFileStoreWriteTimeoutSeconds{1};
 constexpr double kMaxQosNumeric{2.0};
+constexpr std::size_t kMaxLoggedFieldLength{64U};
+constexpr char kFirstPrintableChar{' '};
+constexpr char kLastPrintableChar{'~'};
+
+/// Request fields come from the internet: bound their length and drop control characters.
+[[nodiscard]] std::string sanitizeForLog(const std::string& fieldText) {
+    std::string sanitized = fieldText.substr(0U, kMaxLoggedFieldLength);
+    std::ranges::replace_if(
+        sanitized,
+        [](const char character) {
+            return character < kFirstPrintableChar || character > kLastPrintableChar;
+        },
+        '?');
+    return sanitized;
+}
 
 [[nodiscard]] bool parseDevicesObject(
     const mqtt::json::JsonValue& devicesValue,
@@ -264,9 +280,24 @@ void RemoteServiceComponent::run() {
             return;
         }
         running_ = true;
+        nextMappingRetryTime_ = std::chrono::steady_clock::now() + kInitialMappingRetryDelay;
     }
 
     (void)reloadMappingFromFileStore("startup");
+}
+
+void RemoteServiceComponent::retryMappingLoadIfDue(
+    const std::chrono::steady_clock::time_point currentTime) {
+    {
+        std::lock_guard<std::mutex> lock{stateMutex_};
+        if (!running_ || mappingLoaded_ || currentTime < nextMappingRetryTime_) {
+            return;
+        }
+        mappingRetryDelay_ = std::min(mappingRetryDelay_ * 2, kMaxMappingRetryDelay);
+        nextMappingRetryTime_ = currentTime + mappingRetryDelay_;
+    }
+
+    (void)reloadMappingFromFileStore("retry");
 }
 
 void RemoteServiceComponent::close() {
@@ -312,6 +343,7 @@ std::optional<std::string> RemoteServiceComponent::mappedTopicFor(
 }
 
 bool RemoteServiceComponent::reloadMappingFromFileStore(const std::string& triggerText) {
+    std::lock_guard<std::mutex> reloadLock{mappingReloadMutex_};
     httplib::Client client{config_.fileStoreHost, static_cast<int>(config_.fileStorePort)};
     client.set_connection_timeout(kFileStoreConnectTimeoutSeconds, 0);
     client.set_read_timeout(kFileStoreReadTimeoutSeconds, 0);
@@ -341,6 +373,7 @@ bool RemoteServiceComponent::reloadMappingFromFileStore(const std::string& trigg
     const std::size_t loadedServiceCount = parsedMap.size();
     std::lock_guard<std::mutex> lock{stateMutex_};
     servicesByPath_ = std::move(parsedMap);
+    mappingLoaded_ = true;
 
     std::cout << "remote_service[info] op=reload_mapping reason=success"
               << " trigger=" << triggerText
@@ -398,6 +431,7 @@ RemoteServiceCommandResult RemoteServiceComponent::publishCommand(
     const RemoteServiceCommandRequest& request) {
     RemoteServiceCommandResult resolutionResult = resolveCommand(request);
     if (!resolutionResult.isSuccess()) {
+        logRejectedCommand(request);
         return resolutionResult;
     }
 
@@ -453,6 +487,22 @@ RemoteServiceCommandResult RemoteServiceComponent::publishCommand(
     }
 
     return resolutionResult;
+}
+
+void RemoteServiceComponent::logRejectedCommand(const RemoteServiceCommandRequest& request) const {
+    bool mappingLoaded = false;
+    {
+        std::lock_guard<std::mutex> lock{stateMutex_};
+        mappingLoaded = mappingLoaded_;
+    }
+
+    std::cerr << std::format(
+                     "remote_service[error] op=publish_command reason={} path={} deviceId={}",
+                     mappingLoaded ? "service_not_found" : "mapping_not_loaded",
+                     sanitizeForLog(request.path),
+                     sanitizeForLog(request.deviceId))
+              << '\n'
+              << std::flush;
 }
 
 void RemoteServiceComponent::logOutgoingMessageIfEnabled(const Message& message) const {

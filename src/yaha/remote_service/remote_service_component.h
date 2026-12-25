@@ -8,6 +8,7 @@
 #include "yaha/mqtt_component/mqtt_component.h"
 #include "yaha/remote_service/remote_service_config.h"
 
+#include <chrono>
 #include <map>
 #include <cstdint>
 #include <mutex>
@@ -15,6 +16,9 @@
 #include <string>
 
 namespace yaha {
+
+inline constexpr std::chrono::seconds kInitialMappingRetryDelay{1}; ///< Delay before first mapping load retry.
+inline constexpr std::chrono::seconds kMaxMappingRetryDelay{60};    ///< Upper bound of the doubling retry delay.
 
 /**
  * @brief One configured RemoteService path mapping entry.
@@ -119,6 +123,17 @@ public:
     void run() override;
 
     /**
+     * @brief Retries the FileStore mapping load when no mapping was loaded yet and a retry is due.
+     *
+     * Must be called periodically by the hosting runtime loop. Retries continue with a doubling,
+     * bounded delay until one load succeeds. Does nothing once any load succeeded or while the
+     * component is not running.
+     *
+     * @param currentTime Current monotonic time.
+     */
+    void retryMappingLoadIfDue(std::chrono::steady_clock::time_point currentTime);
+
+    /**
      * @brief Stops lifecycle.
      */
     void close() override;
@@ -179,12 +194,18 @@ private:
     [[nodiscard]] bool isMonitoringTopic(const std::string& topicName) const;
     [[nodiscard]] bool isMatchingMappingReloadEvent(const Message& message) const;
     void logOutgoingMessageIfEnabled(const Message& message) const;
+    void logRejectedCommand(const RemoteServiceCommandRequest& request) const;
 
     RemoteServiceConfig config_{};
+
+    std::mutex mappingReloadMutex_; ///< Serializes complete reloads so an older response never replaces a newer one.
 
     mutable std::mutex stateMutex_;
     RemoteServiceMap servicesByPath_{};
     bool running_{false};
+    bool mappingLoaded_{false};                                 ///< True after the first successful mapping load.
+    std::chrono::seconds mappingRetryDelay_{kInitialMappingRetryDelay}; ///< Delay applied after the next failure.
+    std::chrono::steady_clock::time_point nextMappingRetryTime_{};      ///< Earliest time of the next retry.
 
     mutable std::mutex publishCallbackMutex_;
     PublishCallback publishCallback_{};
